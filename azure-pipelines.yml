@@ -1,0 +1,575 @@
+
+trigger: none
+pr: none
+
+# =====================================================
+# PARAMETERS
+# =====================================================
+
+parameters:
+  - name: environment
+    displayName: Select Environment
+    type: string
+    default: Dev
+    values:
+      - Dev
+      - QA
+      - Prod
+
+  - name: terraformAction
+    displayName: Terraform Action
+    type: string
+    default: plan
+    values:
+      - plan
+      - apply
+      - destroy
+
+  - name: terraformVersion
+    displayName: Terraform Version
+    type: string
+    default: '1.9.8'
+
+  - name: runValidate
+    displayName: Run Terraform Validation
+    type: boolean
+    default: true
+
+# =====================================================
+# SELF-HOSTED WINDOWS AGENT
+# =====================================================
+
+pool:
+  name: Terraform-Pool
+  demands:
+    - Agent.OS -equals Windows_NT
+
+# =====================================================
+# DYNAMIC VARIABLES
+# =====================================================
+
+variables:
+  tfDir: '$(Build.SourcesDirectory)\envoirment\${{ parameters.environment }}'
+
+  stateResourceGroup: 'payal_rg'
+  stateStorageAccount: 'storageaccountq1'
+  stateContainer: 'nextops-remote-state-file'
+
+  ${{ if eq(parameters.environment, 'Dev') }}:
+    stateKey: 'dev-infra.tfstate'
+
+  ${{ if eq(parameters.environment, 'QA') }}:
+    stateKey: 'qa-infra.tfstate'
+
+  ${{ if eq(parameters.environment, 'Prod') }}:
+    stateKey: 'prod-infra.tfstate'
+
+# =====================================================
+# STAGES
+# =====================================================
+
+stages:
+
+# =====================================================
+# STAGE 1: VALIDATE
+# =====================================================
+
+- stage: Validate
+  displayName: 'Terraform Validate - ${{ parameters.environment }}'
+  condition: and(succeeded(), ${{ parameters.runValidate }})
+
+  jobs:
+    - job: ValidateJob
+      displayName: 'Terraform Format, Init and Validate'
+
+      steps:
+        - checkout: self
+          clean: true
+
+        - task: TerraformInstaller@1
+          displayName: 'Install Terraform'
+          inputs:
+            terraformVersion: '${{ parameters.terraformVersion }}'
+
+        # Check directory
+        - task: PowerShell@2
+          displayName: 'Check Terraform Directory'
+          inputs:
+            targetType: inline
+            script: |
+              $tfDir = "$(tfDir)"
+
+              Write-Host "Agent: $env:COMPUTERNAME"
+              Write-Host "Branch: $(Build.SourceBranch)"
+              Write-Host "Repository: $(Build.SourcesDirectory)"
+              Write-Host "Terraform directory: $tfDir"
+
+              if (!(Test-Path -LiteralPath $tfDir -PathType Container)) {
+                  Get-ChildItem "$(Build.SourcesDirectory)" -Force
+                  throw "Terraform directory not found: $tfDir"
+              }
+
+              Get-ChildItem $tfDir -Force
+              Write-Host "Terraform directory found."
+
+        # STEP 1: FORMAT
+        - task: PowerShell@2
+          displayName: '1. Terraform Format'
+          inputs:
+            targetType: inline
+            workingDirectory: '$(tfDir)'
+            script: |
+              $ErrorActionPreference = "Stop"
+
+              Write-Host "Running Terraform formatting..."
+
+              terraform fmt -recursive
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform formatting failed."
+              }
+
+              Write-Host "Terraform formatting completed."
+
+        # STEP 2: INIT
+        - task: PowerShell@2
+          displayName: '2. Terraform Init'
+          inputs:
+            targetType: inline
+            workingDirectory: '$(tfDir)'
+            script: |
+              $ErrorActionPreference = "Stop"
+
+              Write-Host "Running Terraform initialization..."
+
+              terraform init -backend=false -input=false
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform initialization failed."
+              }
+
+              Write-Host "Terraform initialization completed."
+
+        # STEP 3: VALIDATE
+        - task: PowerShell@2
+          displayName: '3. Terraform Validate'
+          inputs:
+            targetType: inline
+            workingDirectory: '$(tfDir)'
+            script: |
+              $ErrorActionPreference = "Stop"
+
+              Write-Host "Running Terraform validation..."
+
+              terraform validate
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform validation failed."
+              }
+
+              Write-Host "Terraform validation successful."
+
+# =====================================================
+# STAGE 2: PLAN
+# =====================================================
+
+- stage: Plan
+  displayName: 'Terraform Plan - ${{ parameters.environment }}'
+  dependsOn: Validate
+
+  condition: |
+    and(
+      not(failed()),
+      not(canceled()),
+      in(dependencies.Validate.result, 'Succeeded', 'Skipped'),
+      ne('${{ parameters.terraformAction }}', 'destroy')
+    )
+
+  jobs:
+    - job: PlanJob
+      displayName: 'Generate Terraform Plan'
+
+      steps:
+        - checkout: self
+
+        - task: TerraformInstaller@1
+          displayName: 'Install Terraform'
+          inputs:
+            terraformVersion: '${{ parameters.terraformVersion }}'
+
+        - task: AzureCLI@2
+          displayName: 'Terraform Backend Init and Plan'
+          inputs:
+            azureSubscription: 'sc-azure-${{ lower(parameters.environment) }}'
+            scriptType: ps
+            scriptLocation: inlineScript
+            addSpnToEnvironment: true
+            useGlobalConfig: false
+            workingDirectory: '$(tfDir)'
+
+            inlineScript: |
+              $ErrorActionPreference = "Stop"
+
+              $env:ARM_USE_OIDC = "true"
+              $env:ARM_USE_AZUREAD = "true"
+              $env:ARM_CLIENT_ID = $env:servicePrincipalId
+              $env:ARM_TENANT_ID = $env:tenantId
+              $env:ARM_OIDC_TOKEN = $env:idToken
+              $env:ARM_SUBSCRIPTION_ID = (az account show --query id -o tsv).Trim()
+
+              if (!$env:ARM_OIDC_TOKEN) {
+                  throw "OIDC token missing."
+              }
+
+              Write-Host "Environment: ${{ parameters.environment }}"
+              Write-Host "State file: $(stateKey)"
+
+              terraform init -input=false `
+                -backend-config="resource_group_name=$(stateResourceGroup)" `
+                -backend-config="storage_account_name=$(stateStorageAccount)" `
+                -backend-config="container_name=$(stateContainer)" `
+                -backend-config="key=$(stateKey)" `
+                -backend-config="use_oidc=true" `
+                -backend-config="use_azuread_auth=true"
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform backend initialization failed."
+              }
+
+              $plan = "$(Build.ArtifactStagingDirectory)\tfplan"
+
+              terraform plan -input=false `
+                -var-file="terraform.tfvars" `
+                -out="$plan"
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform plan failed."
+              }
+
+              Write-Host "Terraform plan successful."
+
+        - task: PublishPipelineArtifact@1
+          displayName: 'Publish Terraform Plan'
+          inputs:
+            targetPath: '$(Build.ArtifactStagingDirectory)\tfplan'
+            artifact: 'terraform-plan'
+            publishLocation: pipeline
+
+# =====================================================
+# STAGE 3: APPLY APPROVAL
+# =====================================================
+
+- stage: ApplyApproval
+  displayName: 'Manual Approval - Apply'
+  dependsOn: Plan
+
+  condition: |
+    and(
+      succeeded(),
+      eq('${{ parameters.terraformAction }}', 'apply')
+    )
+
+  jobs:
+    - job: ApplyApprovalJob
+      displayName: 'Wait for Apply Approval'
+      pool: server
+      timeoutInMinutes: 1440
+
+      steps:
+        - task: ManualValidation@1
+          displayName: 'Approve Terraform Apply'
+          timeoutInMinutes: 1440
+          inputs:
+            notifyUsers: ''
+            instructions: |
+              Review the Terraform Plan artifact.
+
+              Check all resources that will be created,
+              modified or destroyed.
+
+              Approve to continue with Terraform Apply.
+            onTimeout: reject
+
+# =====================================================
+# STAGE 4: APPLY
+# =====================================================
+
+- stage: Apply
+  displayName: 'Terraform Apply - ${{ parameters.environment }}'
+  dependsOn: ApplyApproval
+
+  condition: |
+    and(
+      succeeded(),
+      eq('${{ parameters.terraformAction }}', 'apply')
+    )
+
+  jobs:
+    - deployment: ApplyDeployment
+      displayName: 'Apply Approved Terraform Plan'
+      environment: 'infra-${{ parameters.environment }}-apply'
+
+      pool:
+        name: Terraform-Pool
+        demands:
+          - Agent.OS -equals Windows_NT
+
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - checkout: self
+
+              - task: TerraformInstaller@1
+                inputs:
+                  terraformVersion: '${{ parameters.terraformVersion }}'
+
+              - task: DownloadPipelineArtifact@2
+                displayName: 'Download Terraform Plan'
+                inputs:
+                  buildType: current
+                  artifactName: 'terraform-plan'
+                  targetPath: '$(Pipeline.Workspace)\terraform-plan'
+
+              - task: AzureCLI@2
+                displayName: 'Terraform Apply'
+                inputs:
+                  azureSubscription: 'sc-azure-${{ lower(parameters.environment) }}'
+                  scriptType: ps
+                  scriptLocation: inlineScript
+                  addSpnToEnvironment: true
+                  useGlobalConfig: false
+                  workingDirectory: '$(tfDir)'
+
+                  inlineScript: |
+                    $ErrorActionPreference = "Stop"
+
+                    $env:ARM_USE_OIDC = "true"
+                    $env:ARM_USE_AZUREAD = "true"
+                    $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                    $env:ARM_TENANT_ID = $env:tenantId
+                    $env:ARM_OIDC_TOKEN = $env:idToken
+                    $env:ARM_SUBSCRIPTION_ID = (az account show --query id -o tsv).Trim()
+
+                    terraform init -input=false `
+                      -backend-config="resource_group_name=$(stateResourceGroup)" `
+                      -backend-config="storage_account_name=$(stateStorageAccount)" `
+                      -backend-config="container_name=$(stateContainer)" `
+                      -backend-config="key=$(stateKey)" `
+                      -backend-config="use_oidc=true" `
+                      -backend-config="use_azuread_auth=true"
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Terraform init failed."
+                    }
+
+                    $plan = "$(Pipeline.Workspace)\terraform-plan\tfplan"
+
+                    if (!(Test-Path $plan)) {
+                        throw "Terraform plan artifact not found."
+                    }
+
+                    terraform apply -input=false $plan
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Terraform apply failed."
+                    }
+
+                    Write-Host "Terraform Apply completed."
+
+# =====================================================
+# STAGE 5: DESTROY PLAN
+# =====================================================
+
+- stage: DestroyPlan
+  displayName: 'Terraform Destroy Plan - ${{ parameters.environment }}'
+  dependsOn: Validate
+
+  condition: |
+    and(
+      not(failed()),
+      not(canceled()),
+      in(dependencies.Validate.result, 'Succeeded', 'Skipped'),
+      eq('${{ parameters.terraformAction }}', 'destroy')
+    )
+
+  jobs:
+    - job: DestroyPlanJob
+      displayName: 'Generate Destroy Plan'
+
+      steps:
+        - checkout: self
+
+        - task: TerraformInstaller@1
+          inputs:
+            terraformVersion: '${{ parameters.terraformVersion }}'
+
+        - task: AzureCLI@2
+          displayName: 'Terraform Destroy Plan'
+          inputs:
+            azureSubscription: 'sc-azure-${{ lower(parameters.environment) }}'
+            scriptType: ps
+            scriptLocation: inlineScript
+            addSpnToEnvironment: true
+            useGlobalConfig: false
+            workingDirectory: '$(tfDir)'
+
+            inlineScript: |
+              $ErrorActionPreference = "Stop"
+
+              $env:ARM_USE_OIDC = "true"
+              $env:ARM_USE_AZUREAD = "true"
+              $env:ARM_CLIENT_ID = $env:servicePrincipalId
+              $env:ARM_TENANT_ID = $env:tenantId
+              $env:ARM_OIDC_TOKEN = $env:idToken
+              $env:ARM_SUBSCRIPTION_ID = (az account show --query id -o tsv).Trim()
+
+              terraform init -input=false `
+                -backend-config="resource_group_name=$(stateResourceGroup)" `
+                -backend-config="storage_account_name=$(stateStorageAccount)" `
+                -backend-config="container_name=$(stateContainer)" `
+                -backend-config="key=$(stateKey)" `
+                -backend-config="use_oidc=true" `
+                -backend-config="use_azuread_auth=true"
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform init failed."
+              }
+
+              $plan = "$(Build.ArtifactStagingDirectory)\tfplan-destroy"
+
+              terraform plan -destroy -input=false `
+                -var-file="terraform.tfvars" `
+                -out="$plan"
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform destroy plan failed."
+              }
+
+        - task: PublishPipelineArtifact@1
+          displayName: 'Publish Destroy Plan'
+          inputs:
+            targetPath: '$(Build.ArtifactStagingDirectory)\tfplan-destroy'
+            artifact: 'terraform-destroy-plan'
+            publishLocation: pipeline
+
+# =====================================================
+# STAGE 6: DESTROY APPROVAL
+# =====================================================
+
+- stage: DestroyApproval
+  displayName: 'Manual Approval - Destroy'
+  dependsOn: DestroyPlan
+
+  condition: |
+    and(
+      succeeded(),
+      eq('${{ parameters.terraformAction }}', 'destroy')
+    )
+
+  jobs:
+    - job: DestroyApprovalJob
+      displayName: 'Wait for Destroy Approval'
+      pool: server
+      timeoutInMinutes: 1440
+
+      steps:
+        - task: ManualValidation@1
+          displayName: 'Approve Terraform Destroy'
+          timeoutInMinutes: 1440
+          inputs:
+            notifyUsers: ''
+            instructions: |
+              WARNING: This operation can delete Azure resources.
+
+              Review the Terraform Destroy Plan artifact carefully.
+
+              Approve only if the deletion is intended.
+            onTimeout: reject
+
+# =====================================================
+# STAGE 7: DESTROY
+# =====================================================
+
+- stage: Destroy
+  displayName: 'Terraform Destroy - ${{ parameters.environment }}'
+  dependsOn: DestroyApproval
+
+  condition: |
+    and(
+      succeeded(),
+      eq('${{ parameters.terraformAction }}', 'destroy')
+    )
+
+  jobs:
+    - deployment: DestroyDeployment
+      displayName: 'Execute Approved Destroy'
+      environment: 'infra-${{ parameters.environment }}-destroy'
+
+      pool:
+        name: Terraform-Pool
+        demands:
+          - Agent.OS -equals Windows_NT
+
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - checkout: self
+
+              - task: TerraformInstaller@1
+                inputs:
+                  terraformVersion: '${{ parameters.terraformVersion }}'
+
+              - task: DownloadPipelineArtifact@2
+                displayName: 'Download Destroy Plan'
+                inputs:
+                  buildType: current
+                  artifactName: 'terraform-destroy-plan'
+                  targetPath: '$(Pipeline.Workspace)\terraform-destroy-plan'
+
+              - task: AzureCLI@2
+                displayName: 'Terraform Destroy Apply'
+                inputs:
+                  azureSubscription: 'sc-azure-${{ lower(parameters.environment) }}'
+                  scriptType: ps
+                  scriptLocation: inlineScript
+                  addSpnToEnvironment: true
+                  useGlobalConfig: false
+                  workingDirectory: '$(tfDir)'
+
+                  inlineScript: |
+                    $ErrorActionPreference = "Stop"
+
+                    $env:ARM_USE_OIDC = "true"
+                    $env:ARM_USE_AZUREAD = "true"
+                    $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                    $env:ARM_TENANT_ID = $env:tenantId
+                    $env:ARM_OIDC_TOKEN = $env:idToken
+                    $env:ARM_SUBSCRIPTION_ID = (az account show --query id -o tsv).Trim()
+
+                    terraform init -input=false `
+                      -backend-config="resource_group_name=$(stateResourceGroup)" `
+                      -backend-config="storage_account_name=$(stateStorageAccount)" `
+                      -backend-config="container_name=$(stateContainer)" `
+                      -backend-config="key=$(stateKey)" `
+                      -backend-config="use_oidc=true" `
+                      -backend-config="use_azuread_auth=true"
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Terraform init failed."
+                    }
+
+                    $plan = "$(Pipeline.Workspace)\terraform-destroy-plan\tfplan-destroy"
+
+                    if (!(Test-Path $plan)) {
+                        throw "Terraform destroy plan not found."
+                    }
+
+                    terraform apply -input=false $plan
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Terraform destroy failed."
+                    }
+
+                    Write-Host "Terraform destroy completed."
